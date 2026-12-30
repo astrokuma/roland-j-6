@@ -1,10 +1,28 @@
 import * as Tone from "tone";
 import { arpSequence, buildTimeline, eventAt, STEP_LENGTHS } from "./timeline";
+import VoicePool from "./voicePool";
 
 // Per-voice gain. Four full-scale sawtooth voices sum to roughly +12 dB, so each voice is
 // pulled down far enough that a full chord peaks near 0 dBFS before the master volume.
 const VOICE_VOLUME_DB = -14;
 const PREVIEW_SECONDS = 1.2;
+const VOICES = 16; // Four chords of four notes, for the sequencer and for previews.
+
+// Turn the volume down as resonance goes up. Each step adds about 2 dB at the cutoff (two filter stages),
+// which otherwise overloads the output. At or below the default resonance the level is unchanged.
+const RESONANCE_TRIM_START = 1.5;
+const resonanceTrimDb = (resonance) => -0.8 * Math.max(0, resonance - RESONANCE_TRIM_START);
+
+// The limiter reacts in a few milliseconds, so sharp attacks can get past it. This leaves everything below
+// CLIP_KNEE untouched and rounds off peaks above it, so the output can never exceed CLIP_CEILING.
+const CLIP_KNEE = 0.7;
+const CLIP_CEILING = 0.95;
+const softClip = (x) => {
+  const level = Math.abs(x);
+  if (level <= CLIP_KNEE) return x;
+  const range = CLIP_CEILING - CLIP_KNEE;
+  return Math.sign(x) * (CLIP_KNEE + range * Math.tanh((level - CLIP_KNEE) / range));
+};
 
 // Juno-60 style chorus modes (I and II), which the J-6 engine is modelled on.
 export const CHORUS_MODES = [
@@ -63,7 +81,8 @@ export const DEFAULT_SEQUENCE = {
 
 const ARP_RATE_TICKS = { "4n": 4, "8n": 2, "16n": 1 };
 
-const toNoteNames = (midis) => midis.map((m) => Tone.Frequency(m, "midi").toNote());
+// Phones get a larger audio buffer: a few ms more latency in exchange for fewer dropouts.
+const isPhoneOrTablet = () => window.matchMedia?.("(pointer: coarse)").matches ?? false;
 
 class AudioEngine {
   constructor() {
@@ -79,44 +98,67 @@ class AudioEngine {
     this.arpCache = null;
     this.listeners = new Set();
     this.nodes = null;
+    this.contextReady = false;
     this.reverbTimer = null;
   }
 
   // Audio nodes are created on the first user gesture so the browser doesn't block the context.
   ensureNodes() {
     if (this.nodes) return this.nodes;
-    Tone.getContext().lookAhead = 0.05;
-
-    const limiter = new Tone.Limiter(-1).toDestination();
+    const clipper = new Tone.WaveShaper(softClip, 4096).toDestination();
+    const limiter = new Tone.Limiter(-1).connect(clipper);
     const master = new Tone.Volume(this.sound.masterVolume).connect(limiter);
     const reverb = new Tone.Reverb({ decay: this.sound.reverbTime, preDelay: 0.01, wet: this.sound.reverbLevel }).connect(master);
     const delay = new Tone.FeedbackDelay({ delayTime: this.sound.delayTime, feedback: 0.35, wet: this.sound.delayLevel }).connect(reverb);
     const chorus = new Tone.Chorus({ frequency: 0.5, delayTime: 3.5, depth: 0.5, spread: 180, wet: 0 }).connect(delay).start();
-    const filter = new Tone.Filter({ type: "lowpass", rolloff: -24, frequency: this.sound.cutoff, Q: this.sound.resonance }).connect(chorus);
+    const filter = new Tone.Filter({ type: "lowpass", rolloff: -24, frequency: this.sound.cutoff, Q: this.sound.resonance });
+    const filterTrim = new Tone.Volume(resonanceTrimDb(this.sound.resonance)).connect(chorus);
+    filter.connect(filterTrim);
 
     // Sequencer and previews get separate voices, so a preview never cuts off a sequenced note.
-    const makeSynth = () => new Tone.PolySynth(Tone.Synth, { maxPolyphony: 24, volume: VOICE_VOLUME_DB }).connect(filter);
+    const makeSynth = () => new VoicePool({ size: VOICES, volume: VOICE_VOLUME_DB }).connect(filter);
     const synth = makeSynth();
     const previewSynth = makeSynth();
 
     const loop = new Tone.Loop((time) => this.tick(time), "16n").start(0);
 
-    this.nodes = { limiter, master, reverb, delay, chorus, filter, synth, previewSynth, loop };
+    this.nodes = { clipper, limiter, master, reverb, delay, chorus, filterTrim, filter, synth, previewSynth, loop };
     this.applySound(this.sound, true);
+    this.watchForInterruptions();
     Tone.getTransport().bpm.value = this.bpm;
     return this.nodes;
   }
 
+  prepareContext() {
+    if (this.contextReady) return;
+    this.contextReady = true;
+    if (isPhoneOrTablet()) Tone.setContext(new Tone.Context({ latencyHint: "balanced" }), true);
+    // How far ahead notes are scheduled. Too short, and a busy phone schedules them late.
+    Tone.getContext().lookAhead = 0.1;
+  }
+
   async unlock() {
+    this.prepareContext();
     if (Tone.getContext().state !== "running") await Tone.start();
     return this.ensureNodes();
+  }
+
+  // Phones pause audio for calls, screen lock and app switches, and don't always restart it.
+  // Coming back resumes it. Browsers that insist on a gesture resume on the next touch.
+  watchForInterruptions() {
+    const resume = () => {
+      if (document.visibilityState === "visible" && Tone.getContext().state !== "running") Tone.start().catch(() => {});
+    };
+    document.addEventListener("visibilitychange", resume);
+    window.addEventListener("pageshow", resume);
+    document.addEventListener("pointerdown", resume, { capture: true, passive: true });
   }
 
   applySound(sound, initial = false) {
     const previous = this.sound;
     this.sound = { ...sound };
     if (!this.nodes) return;
-    const { synth, previewSynth, filter, chorus, delay, reverb, master } = this.nodes;
+    const { synth, previewSynth, filter, filterTrim, chorus, delay, reverb, master } = this.nodes;
 
     const oscillator = sound.waveform === "fatsawtooth" ? { type: "fatsawtooth", count: 3, spread: 18 } : sound.waveform === "pulse" ? { type: "pulse", width: 0.3 } : { type: sound.waveform };
     const voice = { oscillator, envelope: { attack: sound.attack, decay: sound.decay, sustain: sound.sustain, release: sound.release } };
@@ -130,6 +172,7 @@ class AudioEngine {
 
     filter.frequency.rampTo(sound.cutoff, 0.05);
     filter.Q.rampTo(sound.resonance, 0.05);
+    filterTrim.volume.rampTo(resonanceTrimDb(sound.resonance), 0.05);
 
     const chorusMode = CHORUS_MODES.find((c) => c.id === sound.chorus) ?? CHORUS_MODES[0];
     chorus.wet.rampTo(chorusMode.id ? 0.5 : 0, 0.05);
@@ -145,7 +188,8 @@ class AudioEngine {
     master.volume.rampTo(sound.masterVolume, 0.05);
 
     // Changing reverb time regenerates the impulse response, so wait until the slider settles.
-    if (initial || previous.reverbTime !== sound.reverbTime) {
+    // Not on first load: ensureNodes already asked for this time, and swapping it mid-chord cuts the reverb tail.
+    if (!initial && previous.reverbTime !== sound.reverbTime) {
       clearTimeout(this.reverbTimer);
       this.reverbTimer = setTimeout(() => {
         reverb.decay = sound.reverbTime;
@@ -177,9 +221,9 @@ class AudioEngine {
 
   async preview(midis) {
     const { previewSynth } = await this.unlock();
-    const now = Tone.immediate();
+    const now = Tone.immediate() + 0.01; // Just ahead of the clock, so the attack isn't clipped.
     previewSynth.releaseAll(now);
-    previewSynth.triggerAttackRelease(toNoteNames(midis), PREVIEW_SECONDS, now, 0.8);
+    previewSynth.play(midis, PREVIEW_SECONDS, now, 0.8);
   }
 
   async start() {
@@ -197,7 +241,7 @@ class AudioEngine {
     if (!this.nodes) return;
     const transport = Tone.getTransport();
     transport.stop();
-    this.nodes.synth.releaseAll();
+    this.nodes.synth.releaseAll(Tone.now());
     this.playing = false;
     this.currentStep = null;
     this.emit();
@@ -228,7 +272,7 @@ class AudioEngine {
     const { synth } = this.nodes;
 
     if (mode === "pad") {
-      if (offset === 0) synth.triggerAttackRelease(toNoteNames(event.notes), event.length * sixteenth * 0.98, time, 0.75);
+      if (offset === 0) synth.play(event.notes, event.length * sixteenth * 0.98, time, 0.75);
       return;
     }
 
@@ -236,16 +280,16 @@ class AudioEngine {
     if (!beatActive) return;
 
     if (mode === "rhythm") {
-      if (position % 4 === 0) synth.triggerAttackRelease(toNoteNames(event.notes), 4 * sixteenth * gate, time, 0.75);
+      if (position % 4 === 0) synth.play(event.notes, 4 * sixteenth * gate, time, 0.75);
       return;
     }
 
     const rate = ARP_RATE_TICKS[arpRate] ?? 1;
     if (offset % rate !== 0) return;
     const cacheKey = `${event.start}|${arpDirection}|${arpOctaves}`;
-    if (this.arpCache?.key !== cacheKey) this.arpCache = { key: cacheKey, notes: toNoteNames(arpSequence(event.notes, arpDirection, arpOctaves)) };
+    if (this.arpCache?.key !== cacheKey) this.arpCache = { key: cacheKey, notes: arpSequence(event.notes, arpDirection, arpOctaves) };
     const notes = this.arpCache.notes;
-    synth.triggerAttackRelease(notes[Math.floor(offset / rate) % notes.length], rate * sixteenth * gate, time, 0.7);
+    synth.play([notes[Math.floor(offset / rate) % notes.length]], rate * sixteenth * gate, time, 0.7);
   }
 
   subscribe(listener) {
