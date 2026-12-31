@@ -5,11 +5,11 @@ const HARMONICS = 512;
 const PULSE_WIDTH = 0.35;
 const FAT_VOICES = 3;
 const FAT_SPREAD_CENTS = 18;
-// Keep every waveform about as loud as it was with Tone's own oscillators.
-const WAVE_GAIN = { fatsawtooth: 0.38, pulse: 1.75 };
+// Balances the waveforms so presets sound about equally loud. Triangle has few harmonics, so phone speakers barely play it.
+const WAVE_GAIN = { fatsawtooth: 0.5, pulse: 1.75, triangle: 1.9 };
 
 // Time constant for an exponential segment that settles within `seconds` (the same curve Tone.js uses).
-const settle = (seconds) => Math.log(seconds + 1) / Math.log(200);
+export const settle = (seconds) => Math.log(seconds + 1) / Math.log(200);
 
 const sawHarmonic = (n) => (2 / (Math.PI * n)) * (n % 2 ? 1 : -1);
 
@@ -91,7 +91,7 @@ export default class VoicePool {
   startVoice(midi, duration, time, velocity) {
     const { decay, sustain, release } = this.envelope;
     // A slow attack would never reach full level on a short note, leaving pad sounds very quiet in arpeggios.
-    const attack = Math.min(this.envelope.attack, duration);
+    const attack = Math.min(this.envelope.attack, duration / 2);
     const oscillators = this.createOscillators(440 * 2 ** ((midi - 69) / 12));
     const gain = this.context.createGain();
     const peak = velocity * (WAVE_GAIN[this.waveform] ?? 1);

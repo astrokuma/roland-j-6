@@ -1,11 +1,13 @@
 import * as Tone from "tone";
 import { arpSequence, buildTimeline, eventAt, STEP_LENGTHS } from "./timeline";
+import { Chorus, Reverb } from "./effects";
 import VoicePool from "./voicePool";
 
 // Per-voice gain. Four full-scale sawtooth voices sum to roughly +12 dB, so each voice is
 // pulled down far enough that a full chord peaks near 0 dBFS before the master volume.
 const VOICE_VOLUME_DB = -14;
 const PREVIEW_SECONDS = 1.2;
+const ARP_VELOCITY = 1.1; // Single notes, so louder than each note of a chord.
 const VOICES = 16; // Four chords of four notes, for the sequencer and for previews.
 
 // Turn the volume down as resonance goes up. Each step adds about 2 dB at the cutoff (two filter stages),
@@ -82,7 +84,7 @@ export const DEFAULT_SEQUENCE = {
 const ARP_RATE_TICKS = { "4n": 4, "8n": 2, "16n": 1 };
 
 // Phones get a larger audio buffer: a little more latency in exchange for fewer dropouts.
-const PHONE_LATENCY_SECONDS = 0.05;
+const PHONE_LATENCY_SECONDS = 0.1;
 
 // How far ahead notes are scheduled. Playing looks further ahead, so a page that stalls briefly doesn't leave
 // a gap in the music. Idle stays short, so PLAY responds straight away.
@@ -114,11 +116,12 @@ class AudioEngine {
     const clipper = new Tone.WaveShaper(softClip, 4096).toDestination();
     const limiter = new Tone.Limiter(-1).connect(clipper);
     const master = new Tone.Volume(this.sound.masterVolume).connect(limiter);
-    const reverb = new Tone.Reverb({ decay: this.sound.reverbTime, preDelay: 0.01, wet: this.sound.reverbLevel }).connect(master);
-    const delay = new Tone.FeedbackDelay({ delayTime: this.sound.delayTime, feedback: 0.35, wet: this.sound.delayLevel }).connect(reverb);
-    const chorus = new Tone.Chorus({ frequency: 0.5, delayTime: 3.5, depth: 0.5, spread: 180, wet: 0 }).connect(delay).start();
+    const reverb = new Reverb({ mono: isPhoneOrTablet() }).connect(master);
+    reverb.setTime(this.sound.reverbTime);
+    const delay = new Tone.FeedbackDelay({ delayTime: this.sound.delayTime, feedback: 0.35, wet: this.sound.delayLevel }).connect(reverb.input);
+    const chorus = new Chorus().connect(delay);
     const filter = new Tone.Filter({ type: "lowpass", rolloff: -24, frequency: this.sound.cutoff, Q: this.sound.resonance });
-    const filterTrim = new Tone.Volume(resonanceTrimDb(this.sound.resonance)).connect(chorus);
+    const filterTrim = new Tone.Volume(resonanceTrimDb(this.sound.resonance)).connect(chorus.input);
     filter.connect(filterTrim);
 
     // Sequencer and previews get separate voices, so a preview never cuts off a sequenced note.
@@ -178,17 +181,11 @@ class AudioEngine {
     filter.Q.rampTo(sound.resonance, 0.05);
     filterTrim.volume.rampTo(resonanceTrimDb(sound.resonance), 0.05);
 
-    const chorusMode = CHORUS_MODES.find((c) => c.id === sound.chorus) ?? CHORUS_MODES[0];
-    chorus.wet.rampTo(chorusMode.id ? 0.5 : 0, 0.05);
-    if (chorusMode.id) {
-      chorus.frequency.value = chorusMode.frequency;
-      chorus.depth = chorusMode.depth;
-      chorus.delayTime = chorusMode.delayTime;
-    }
+    chorus.setMode(CHORUS_MODES.find((c) => c.id === sound.chorus && c.id) ?? null);
 
     delay.wet.rampTo(sound.delayLevel, 0.05);
     delay.delayTime.rampTo(sound.delayTime, 0.1);
-    reverb.wet.rampTo(sound.reverbLevel, 0.05);
+    reverb.setMix(sound.reverbLevel);
     master.volume.rampTo(sound.masterVolume, 0.05);
 
     // Changing reverb time regenerates the impulse response, so wait until the slider settles.
@@ -196,7 +193,7 @@ class AudioEngine {
     if (!initial && previous.reverbTime !== sound.reverbTime) {
       clearTimeout(this.reverbTimer);
       this.reverbTimer = setTimeout(() => {
-        reverb.decay = sound.reverbTime;
+        reverb.setTime(sound.reverbTime);
       }, 250);
     }
   }
@@ -295,7 +292,7 @@ class AudioEngine {
     const cacheKey = `${event.start}|${arpDirection}|${arpOctaves}`;
     if (this.arpCache?.key !== cacheKey) this.arpCache = { key: cacheKey, notes: arpSequence(event.notes, arpDirection, arpOctaves) };
     const notes = this.arpCache.notes;
-    synth.play([notes[Math.floor(offset / rate) % notes.length]], rate * sixteenth * gate, time, 0.7);
+    synth.play([notes[Math.floor(offset / rate) % notes.length]], rate * sixteenth * gate, time, ARP_VELOCITY);
   }
 
   subscribe(listener) {
