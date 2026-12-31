@@ -81,7 +81,13 @@ export const DEFAULT_SEQUENCE = {
 
 const ARP_RATE_TICKS = { "4n": 4, "8n": 2, "16n": 1 };
 
-// Phones get a larger audio buffer: a few ms more latency in exchange for fewer dropouts.
+// Phones get a larger audio buffer: a little more latency in exchange for fewer dropouts.
+const PHONE_LATENCY_SECONDS = 0.05;
+
+// How far ahead notes are scheduled. Playing looks further ahead, so a page that stalls briefly doesn't leave
+// a gap in the music. Idle stays short, so PLAY responds straight away.
+const IDLE_LOOK_AHEAD = 0.05;
+const PLAYING_LOOK_AHEAD = 0.25;
 const isPhoneOrTablet = () => window.matchMedia?.("(pointer: coarse)").matches ?? false;
 
 class AudioEngine {
@@ -132,9 +138,14 @@ class AudioEngine {
   prepareContext() {
     if (this.contextReady) return;
     this.contextReady = true;
-    if (isPhoneOrTablet()) Tone.setContext(new Tone.Context({ latencyHint: "balanced" }), true);
-    // How far ahead notes are scheduled. Too short, and a busy phone schedules them late.
-    Tone.getContext().lookAhead = 0.1;
+    if (isPhoneOrTablet()) Tone.setContext(new Tone.Context({ latencyHint: PHONE_LATENCY_SECONDS }), true);
+    this.setLookAhead(IDLE_LOOK_AHEAD);
+  }
+
+  setLookAhead(seconds) {
+    const context = Tone.getContext();
+    context.lookAhead = seconds;
+    context.updateInterval = 0.025; // Setting lookAhead also changes this, so put it back.
   }
 
   async unlock() {
@@ -160,15 +171,8 @@ class AudioEngine {
     if (!this.nodes) return;
     const { synth, previewSynth, filter, filterTrim, chorus, delay, reverb, master } = this.nodes;
 
-    const oscillator = sound.waveform === "fatsawtooth" ? { type: "fatsawtooth", count: 3, spread: 18 } : sound.waveform === "pulse" ? { type: "pulse", width: 0.3 } : { type: sound.waveform };
-    const voice = { oscillator, envelope: { attack: sound.attack, decay: sound.decay, sustain: sound.sustain, release: sound.release } };
-    if (initial || previous.waveform !== sound.waveform) {
-      synth.set(voice);
-      previewSynth.set(voice);
-    } else {
-      synth.set({ envelope: voice.envelope });
-      previewSynth.set({ envelope: voice.envelope });
-    }
+    synth.set(sound);
+    previewSynth.set(sound);
 
     filter.frequency.rampTo(sound.cutoff, 0.05);
     filter.Q.rampTo(sound.resonance, 0.05);
@@ -233,6 +237,7 @@ class AudioEngine {
     this.scheduledStep = null;
     this.arpCache = null;
     Tone.getTransport().start("+0.05");
+    this.setLookAhead(PLAYING_LOOK_AHEAD);
     this.playing = true;
     this.emit();
   }
@@ -240,8 +245,9 @@ class AudioEngine {
   stop() {
     if (!this.nodes) return;
     const transport = Tone.getTransport();
+    this.setLookAhead(IDLE_LOOK_AHEAD);
     transport.stop();
-    this.nodes.synth.releaseAll(Tone.now());
+    this.nodes.synth.releaseAll(Tone.immediate() + 0.01); // Also silences notes already scheduled.
     this.playing = false;
     this.currentStep = null;
     this.emit();
